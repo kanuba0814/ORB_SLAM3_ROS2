@@ -37,6 +37,34 @@ ALLOWED_IMU_TOPICS = {"/sync/imu", "/sync/imu_batch"}
 BANNED_SELECTED_TOPICS = {"/image_raw", "/imu/data_raw", "/imu/raw_hw"}
 
 
+def parse_topic_csv(value: str) -> list[str]:
+    return [topic.strip() for topic in value.split(",") if topic.strip()]
+
+
+def default_replay_topics(
+    bag_topics: set[str],
+    image_topic: str,
+    imu_topic: str,
+) -> list[str]:
+    ordered_candidates = [
+        image_topic,
+        imu_topic,
+    ]
+    replay_topics: list[str] = []
+    for topic in ordered_candidates:
+        if topic in bag_topics and topic not in replay_topics:
+            replay_topics.append(topic)
+    return replay_topics
+
+
+def selected_topic_defaults(image_topic: str, imu_topic: str) -> list[str]:
+    topics: list[str] = []
+    for topic in (image_topic, imu_topic):
+        if topic and topic not in topics:
+            topics.append(topic)
+    return topics
+
+
 def read_latest_bag(explicit_bag: str | None, latest_file: Path | None) -> Path:
     if explicit_bag:
         return Path(explicit_bag).expanduser().resolve()
@@ -76,6 +104,8 @@ def launch_command(args: argparse.Namespace, bag_path: Path) -> list[str]:
         f"use_pangolin:={str(args.use_pangolin).lower()}",
         f"rate:={args.rate}",
         f"duration:={args.duration}",
+        f"start_offset:={args.start_offset}",
+        f"replay_topics:={args.replay_topics}",
         f"play_delay:={args.play_delay}",
         f"qos_profile_overrides_path:={args.qos_profile_overrides_path}",
     ]
@@ -198,6 +228,35 @@ def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]
     if missing:
         raise ValueError(f"selected replay topics are missing from bag: {missing}")
 
+    replay_topics = (
+        parse_topic_csv(args.replay_topics)
+        if args.replay_topics
+        else default_replay_topics(topics, args.image_topic, args.imu_topic)
+    )
+    if not replay_topics:
+        raise ValueError("no replay topics selected")
+    banned_replay = sorted(set(replay_topics) & BANNED_SELECTED_TOPICS)
+    if banned_replay:
+        raise ValueError(f"replay topics include forbidden topics: {banned_replay}")
+    unsupported_replay = sorted(
+        topic for topic in replay_topics if topic not in ALLOWED_REPLAY_TOPICS
+    )
+    if unsupported_replay:
+        raise ValueError(
+            f"replay topics must be allowed sync-only topics: {unsupported_replay}"
+        )
+    missing_selected_replay = sorted(
+        topic for topic in selected_topics if topic not in replay_topics
+    )
+    if missing_selected_replay:
+        raise ValueError(
+            f"replay topics do not include selected ORB topics: {missing_selected_replay}"
+        )
+    missing_replay = sorted(topic for topic in replay_topics if topic not in topics)
+    if missing_replay:
+        raise ValueError(f"replay topics are missing from bag: {missing_replay}")
+    args.replay_topics = ",".join(replay_topics)
+
     settings_file = Path(args.settings_file).expanduser()
     if not settings_file.exists():
         raise FileNotFoundError(f"settings file does not exist: {settings_file}")
@@ -211,10 +270,16 @@ def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]
     try:
         rate = max(float(args.rate), 1e-6)
         requested_duration_sec = float(args.duration)
+        start_offset_sec = float(args.start_offset)
         play_delay_sec = max(float(args.play_delay), 0.0)
         timeout_sec = float(args.timeout_sec)
     except ValueError as exc:
         raise ValueError(f"invalid replay timing argument: {exc}") from exc
+    if start_offset_sec != 0.0:
+        raise ValueError(
+            "final stability replay must start at the beginning of the bag: "
+            f"start_offset={start_offset_sec}"
+        )
     bag_time_span_sec = read_bag_time_span_sec(bag_path)
     replay_duration_sec = (
         requested_duration_sec
@@ -244,6 +309,7 @@ def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]
     return {
         "bag_topics": sorted(topics),
         "ignored_bag_topics": ignored,
+        "replay_topics": replay_topics,
         "selected_topics": {
             "image": args.image_topic,
             "imu": args.imu_topic,
@@ -254,6 +320,7 @@ def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]
         "required_timeout_sec": required_timeout_sec,
         "timeout_sec": timeout_sec,
         "rate": rate,
+        "start_offset_sec": start_offset_sec,
         "play_delay_sec": play_delay_sec,
         "settings_camera_fps": settings_camera_fps,
         "settings_file": str(settings_file),
@@ -271,16 +338,16 @@ def write_aggregate(
     preflight: dict[str, Any] | None = None,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
+    def is_run_passed(item: dict[str, Any]) -> bool:
+        return bool(item.get("stability_pass") and item.get("returncode") == 0)
+
     aggregate = {
         "label": label,
         "bag_path": str(bag_path),
         "preflight": preflight or {},
         "run_count": len(summaries),
-        "pass_count": sum(1 for item in summaries if item.get("stability_pass")),
-        "all_passed": bool(summaries) and all(
-            item.get("stability_pass") and item.get("returncode") == 0
-            for item in summaries
-        ),
+        "pass_count": sum(1 for item in summaries if is_run_passed(item)),
+        "all_passed": bool(summaries) and all(is_run_passed(item) for item in summaries),
         "runs": summaries,
     }
     (output_dir / f"{label}.json").write_text(
@@ -320,6 +387,7 @@ def write_aggregate(
         "controlled_backlog_pass",
         "pose_publish_blocked_count",
         "invalid_pose_publish_count",
+        "runtime_error_count",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -366,6 +434,7 @@ def write_aggregate(
                 "controlled_backlog_pass": item.get("controlled_backlog_pass"),
                 "pose_publish_blocked_count": item.get("pose_publish_blocked_count"),
                 "invalid_pose_publish_count": item.get("invalid_pose_publish_count"),
+                "runtime_error_count": item.get("runtime_error_count"),
             })
 
     lines = [
@@ -378,6 +447,8 @@ def write_aggregate(
         f"`{(preflight or {}).get('selected_topics', {}).get('imu')}`",
         "- ignored_bag_topics: "
         f"`{', '.join((preflight or {}).get('ignored_bag_topics', []))}`",
+        "- replay_topics: "
+        f"`{', '.join((preflight or {}).get('replay_topics', []))}`",
         "- image_topic_fps_span: "
         f"`{(preflight or {}).get('image_topic_stats', {}).get('fps_span')}`",
         "- settings_camera_fps: "
@@ -396,14 +467,16 @@ def write_aggregate(
         f"`{(preflight or {}).get('timeout_sec')}`",
         "- rate: "
         f"`{(preflight or {}).get('rate')}`",
+        "- start_offset_sec: "
+        f"`{(preflight or {}).get('start_offset_sec')}`",
         "- play_delay_sec: "
         f"`{(preflight or {}).get('play_delay_sec')}`",
         f"- run_count: `{len(summaries)}`",
         f"- pass_count: `{aggregate['pass_count']}`",
         f"- all_passed: `{aggregate['all_passed']}`",
         "",
-        "| Run | Return | Pass | V2 Tags | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | IMU Lag P95 ms | Image Age P95 ms | ORB FPS P50 | Input FPS P50 | Backlog OK | Img Buf Max | Invalid Pose Publishes |",
-        "| ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
+        "| Run | Return | Pass | V2 Tags | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | IMU Lag P95 ms | Image Age P95 ms | ORB FPS P50 | Input FPS P50 | Backlog OK | Img Buf Max | Invalid Pose Publishes | Runtime Errors |",
+        "| ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
     ]
     for index, item in enumerate(summaries, start=1):
         lines.append(
@@ -422,7 +495,8 @@ def write_aggregate(
             f"{item.get('input_image_fps_est', {}).get('p50')} | "
             f"{item.get('controlled_backlog_pass')} | "
             f"{item.get('img_buf_size_max')} | "
-            f"{item.get('invalid_pose_publish_count')} |"
+            f"{item.get('invalid_pose_publish_count')} | "
+            f"{item.get('runtime_error_count')} |"
         )
     (output_dir / f"{label}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -463,6 +537,15 @@ def main() -> int:
     parser.add_argument("--use-pangolin", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--rate", default="1.0")
     parser.add_argument("--duration", default="0.0")
+    parser.add_argument("--start-offset", default="0.0")
+    parser.add_argument(
+        "--replay-topics",
+        default="",
+        help=(
+            "Comma-separated topics passed to ros2 bag play --topics. "
+            "Defaults to present sync-only topics from the bag."
+        ),
+    )
     parser.add_argument("--play-delay", default="2.0")
     parser.add_argument(
         "--qos-profile-overrides-path",
@@ -486,8 +569,18 @@ def main() -> int:
             preflight_info = preflight_replay(args, bag_path)
         except Exception as exc:
             parser.error(f"preflight failed: {exc}")
+    elif not args.replay_topics:
+        args.replay_topics = ",".join(
+            selected_topic_defaults(args.image_topic, args.imu_topic)
+        )
     if args.preflight_only:
+        replay_topics = args.replay_topics or ",".join(
+            selected_topic_defaults(args.image_topic, args.imu_topic)
+        )
         print(f"preflight passed for {bag_path}")
+        print(f"replay_topics: {replay_topics}")
+        if preflight_info:
+            print(f"start_offset_sec: {preflight_info.get('start_offset_sec')}")
         return 0
     args.output_dir.mkdir(parents=True, exist_ok=True)
     summaries: list[dict[str, Any]] = []

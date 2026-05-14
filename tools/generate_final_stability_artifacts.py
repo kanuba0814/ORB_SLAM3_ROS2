@@ -17,8 +17,18 @@ EXTRA_WS = WORKSPACE / "extra_ws"
 PACKAGE_ROOT = EXTRA_WS / "src" / "ORB_SLAM3_ROS2"
 DEFAULT_OUTPUT_DIR = EXTRA_WS / "debug_runs" / "fix_until_stable"
 DEFAULT_SETTINGS = PACKAGE_ROOT / "config" / "Monocular-Inertial" / "rmoncam_h30.yaml"
+DEFAULT_LATEST_FILES = (
+    WORKSPACE / "bags" / "LATEST_BAG.txt",
+    WORKSPACE / "bags" / "goalDebug" / "LATEST_BAG.txt",
+)
 ALLOWED_IMAGE_TOPIC = "/sync/image_raw"
 ALLOWED_IMU_TOPICS = {"/sync/imu", "/sync/imu_batch"}
+ALLOWED_REPLAY_TOPICS = {
+    ALLOWED_IMAGE_TOPIC,
+    *ALLOWED_IMU_TOPICS,
+    "/imu/pipeline_ready",
+    "/rosout",
+}
 BANNED_SELECTED_TOPICS = {"/image_raw", "/imu/data_raw", "/imu/raw_hw"}
 CAMERA_FPS_RE = re.compile(
     r"^\s*Camera\.fps\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$"
@@ -31,6 +41,26 @@ def load_json(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"{path} is not a JSON object")
     return data
+
+
+def read_latest_bag() -> Path:
+    for latest_file in DEFAULT_LATEST_FILES:
+        if latest_file.exists():
+            content = latest_file.read_text(encoding="utf-8").strip()
+            if content:
+                return Path(content).expanduser().resolve()
+    raise FileNotFoundError("no LATEST_BAG.txt found for final replay validation")
+
+
+def require_aggregate_bag_matches_latest(aggregate: dict[str, Any]) -> Path:
+    latest_bag = read_latest_bag()
+    aggregate_bag = Path(str(aggregate.get("bag_path"))).expanduser().resolve()
+    if aggregate_bag != latest_bag:
+        raise ValueError(
+            "aggregate bag_path does not match current LATEST_BAG: "
+            f"aggregate={aggregate_bag}, latest={latest_bag}"
+        )
+    return latest_bag
 
 
 def metric(run: dict[str, Any], dotted_key: str) -> Any:
@@ -102,6 +132,31 @@ def require_final_replay_preflight(aggregate: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"preflight IMU topic must be one of {sorted(ALLOWED_IMU_TOPICS)}"
         )
+    replay_topics = preflight.get("replay_topics")
+    if not isinstance(replay_topics, list) or not replay_topics:
+        raise ValueError("preflight is missing replay_topics")
+    replay_topic_set = {str(topic) for topic in replay_topics}
+    banned_replay = sorted(replay_topic_set & BANNED_SELECTED_TOPICS)
+    if banned_replay:
+        raise ValueError(
+            f"preflight replay topics include forbidden topics: {banned_replay}"
+        )
+    unsupported_replay = sorted(
+        topic for topic in replay_topic_set
+        if topic not in ALLOWED_REPLAY_TOPICS
+    )
+    if unsupported_replay:
+        raise ValueError(
+            f"preflight replay topics are not sync-only allowed topics: {unsupported_replay}"
+        )
+    missing_selected_replay = sorted(
+        topic for topic in selected if topic not in replay_topic_set
+    )
+    if missing_selected_replay:
+        raise ValueError(
+            "preflight replay topics do not include selected ORB topics: "
+            f"{missing_selected_replay}"
+        )
 
     image_topic_stats = preflight.get("image_topic_stats")
     if not isinstance(image_topic_stats, dict):
@@ -122,6 +177,12 @@ def require_final_replay_preflight(aggregate: dict[str, Any]) -> dict[str, Any]:
     timeout_sec = require_float(preflight, "timeout_sec")
     for key in ("bag_time_span_sec", "replay_duration_sec", "rate", "play_delay_sec"):
         require_float(preflight, key)
+    start_offset_sec = require_float(preflight, "start_offset_sec")
+    if start_offset_sec != 0.0:
+        raise ValueError(
+            "preflight replay did not start at the beginning of the bag: "
+            f"start_offset_sec={start_offset_sec}"
+        )
     bag_time_span_sec = require_float(preflight, "bag_time_span_sec")
     replay_duration_sec = require_float(preflight, "replay_duration_sec")
     if abs(replay_duration_sec - bag_time_span_sec) > 1e-6:
@@ -197,6 +258,22 @@ def require_ros2_wrapper_command(
         "h30_bag_replay.launch.py",
     )
     missing = [part for part in required_parts if part not in command_parts]
+    required_arguments = {
+        "play_bag": "true",
+        "sensor_type": "imu-monocular",
+        "orb_time_offset_mode": "zero_for_sync",
+        "debug_enable": "true",
+        "debug_runtime_metrics": "true",
+        "enable_video_recording": "false",
+        "publish_pose_only_when_tracking_ok": "true",
+        "max_image_queue_size": "2",
+        "max_imu_queue_size": "500",
+        "drop_stale_images": "true",
+        "use_rviz": "false",
+        "use_pangolin": "false",
+    }
+    for key, expected_value in required_arguments.items():
+        require_command_argument(command_parts, key, expected_value, missing)
     selected_topics = preflight.get("selected_topics", {})
     require_command_argument(
         command_parts,
@@ -230,6 +307,11 @@ def require_ros2_wrapper_command(
     )
     require_command_float_argument(command_parts, "rate", preflight.get("rate"), missing)
     require_command_float_argument(command_parts, "duration", "0.0", missing)
+    require_command_float_argument(command_parts, "start_offset", "0.0", missing)
+    require_command_float_argument(command_parts, "cam_imu_time_offset", "0.0", missing)
+    require_command_float_argument(command_parts, "max_image_age_ms", "200.0", missing)
+    replay_topics = ",".join(str(topic) for topic in preflight.get("replay_topics", []))
+    require_command_argument(command_parts, "replay_topics", replay_topics, missing)
     require_command_float_argument(
         command_parts,
         "play_delay",
@@ -348,6 +430,12 @@ def require_run_stability_gates(run: dict[str, Any], index: int) -> None:
         run.get("invalid_pose_publish_count"),
         lambda value: int(value) == 0,
     )
+    require_metric_gate(
+        failures,
+        "runtime_error_count",
+        run.get("runtime_error_count"),
+        lambda value: int(value) == 0,
+    )
     if failures:
         raise ValueError(
             f"run {index} does not satisfy final stability gates: "
@@ -364,6 +452,11 @@ def require_passing_aggregate(aggregate: dict[str, Any], min_runs: int) -> list[
     all_passed = bool(aggregate.get("all_passed"))
     if run_count < min_runs or len(runs) < min_runs:
         raise ValueError(f"need at least {min_runs} replay runs, found {len(runs)}")
+    if run_count != len(runs):
+        raise ValueError(
+            f"aggregate run_count does not match runs length: "
+            f"run_count={run_count}, runs={len(runs)}"
+        )
     if pass_count != len(runs) or not all_passed:
         raise ValueError(
             f"aggregate is not fully passing: pass_count={pass_count}, "
@@ -372,15 +465,36 @@ def require_passing_aggregate(aggregate: dict[str, Any], min_runs: int) -> list[
     preflight = aggregate.get("preflight")
     if not isinstance(preflight, dict):
         raise ValueError("aggregate is missing replay preflight metadata")
+    first_command = runs[0].get("command") if runs else None
     for index, run in enumerate(runs, start=1):
         if not isinstance(run, dict):
             raise ValueError(f"run {index} is not a JSON object")
+        if run.get("command") != first_command:
+            raise ValueError(f"run {index} command differs from run 1 command")
+        if int(run.get("run_index", 0) or 0) != index:
+            raise ValueError(
+                f"run {index} has run_index={run.get('run_index')}, expected {index}"
+            )
+        elapsed_wall_sec = run.get("elapsed_wall_sec")
+        try:
+            elapsed_ok = float(elapsed_wall_sec) > 0.0
+        except (TypeError, ValueError):
+            elapsed_ok = False
+        if not elapsed_ok:
+            raise ValueError(
+                f"run {index} has invalid elapsed_wall_sec={elapsed_wall_sec}"
+            )
         if not run.get("stability_pass"):
             raise ValueError(f"run {index} has stability_pass={run.get('stability_pass')}")
         if int(run.get("returncode", 1) or 0) != 0:
             raise ValueError(f"run {index} has returncode={run.get('returncode')}")
+        errors = run.get("errors")
+        if isinstance(errors, list) and errors:
+            raise ValueError(f"run {index} has runtime errors: {errors[:3]}")
         require_ros2_wrapper_command(run, index, aggregate, preflight)
         required_metrics = (
+            "run_index",
+            "elapsed_wall_sec",
             "imu_initialized",
             "required_v2_tags_present",
             "first_imu_initialized_time",
@@ -401,6 +515,7 @@ def require_passing_aggregate(aggregate: dict[str, Any], min_runs: int) -> list[
             "orb_processed_fps_est.p50",
             "pose_publish_blocked_count",
             "invalid_pose_publish_count",
+            "runtime_error_count",
         )
         missing = [name for name in required_metrics if metric(run, name) is None]
         if missing:
@@ -417,9 +532,9 @@ def render_metrics_table(runs: list[dict[str, Any]]) -> str:
         "Max lost streak s | Final KFs | Median inliers | Median MPs | "
         "IMU lag p50/p95 ms | Track p50/p95 ms | Image age p95 ms | "
         "Img buf max | Dropped images | ORB FPS p50 | Pose blocked | "
-        "Invalid pose publishes |",
+        "Invalid pose publishes | Runtime errors |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-        "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for index, run in enumerate(runs, start=1):
         lines.append(
@@ -439,7 +554,8 @@ def render_metrics_table(runs: list[dict[str, Any]]) -> str:
             f"{run.get('dropped_img_count')} | "
             f"{metric(run, 'orb_processed_fps_est.p50')} | "
             f"{run.get('pose_publish_blocked_count')} | "
-            f"{run.get('invalid_pose_publish_count')} |"
+            f"{run.get('invalid_pose_publish_count')} | "
+            f"{run.get('runtime_error_count')} |"
         )
     return "\n".join(lines)
 
@@ -501,10 +617,12 @@ def render_report(
         f"`{preflight.get('selected_topics', {}).get('imu')}`",
         f"- settings_camera_fps: `{preflight.get('settings_camera_fps')}`",
         f"- settings_file: `{preflight.get('settings_file')}`",
+        f"- replay_topics: `{', '.join(preflight.get('replay_topics', []))}`",
         "- image_topic_fps_span: "
         f"`{preflight.get('image_topic_stats', {}).get('fps_span')}`",
         f"- timeout_sec: `{preflight.get('timeout_sec')}`",
         f"- required_timeout_sec: `{preflight.get('required_timeout_sec')}`",
+        f"- start_offset_sec: `{preflight.get('start_offset_sec')}`",
         "",
         "## Launch Command",
         "",
@@ -588,6 +706,7 @@ def main() -> int:
     args = parser.parse_args()
 
     aggregate = load_json(args.aggregate_json)
+    latest_bag = require_aggregate_bag_matches_latest(aggregate)
     preflight = require_final_replay_preflight(aggregate)
     runs = require_passing_aggregate(aggregate, args.min_runs)
     if not args.settings_file.exists():
@@ -627,6 +746,7 @@ def main() -> int:
         + "\n",
         encoding="utf-8",
     )
+    print(f"validated latest bag: {latest_bag}")
     print(f"wrote final artifacts to {args.output_dir}")
     return 0
 

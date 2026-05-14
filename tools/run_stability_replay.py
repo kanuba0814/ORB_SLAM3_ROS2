@@ -75,7 +75,10 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
         "bag_path": str(bag_path),
         "run_count": len(summaries),
         "pass_count": sum(1 for item in summaries if item.get("stability_pass")),
-        "all_passed": bool(summaries) and all(item.get("stability_pass") for item in summaries),
+        "all_passed": bool(summaries) and all(
+            item.get("stability_pass") and item.get("returncode") == 0
+            for item in summaries
+        ),
         "runs": summaries,
     }
     (output_dir / f"{label}.json").write_text(
@@ -87,6 +90,7 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
     fieldnames = [
         "run",
         "stability_pass",
+        "required_v2_tags_present",
         "imu_initialized",
         "ok_ratio_after_init",
         "reset_count_after_init",
@@ -94,6 +98,8 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
         "final_keyframes",
         "median_tracked_map_points_after_init",
         "median_inliers_after_init",
+        "image_to_last_imu_ms_p50",
+        "image_to_last_imu_ms_p95",
         "track_ms_p50",
         "track_ms_p95",
         "processed_image_age_ms_p95",
@@ -109,6 +115,7 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
             writer.writerow({
                 "run": index,
                 "stability_pass": item.get("stability_pass"),
+                "required_v2_tags_present": item.get("required_v2_tags_present"),
                 "imu_initialized": item.get("imu_initialized"),
                 "ok_ratio_after_init": item.get("ok_ratio_after_init"),
                 "reset_count_after_init": item.get("reset_count_after_init"),
@@ -117,6 +124,10 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
                 "median_tracked_map_points_after_init": item.get(
                     "median_tracked_map_points_after_init"),
                 "median_inliers_after_init": item.get("median_inliers_after_init"),
+                "image_to_last_imu_ms_p50": item.get(
+                    "image_to_last_imu_ms", {}).get("p50"),
+                "image_to_last_imu_ms_p95": item.get(
+                    "image_to_last_imu_ms", {}).get("p95"),
                 "track_ms_p50": item.get("track_ms", {}).get("p50"),
                 "track_ms_p95": item.get("track_ms", {}).get("p95"),
                 "processed_image_age_ms_p95": item.get(
@@ -135,18 +146,20 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
         f"- pass_count: `{aggregate['pass_count']}`",
         f"- all_passed: `{aggregate['all_passed']}`",
         "",
-        "| Run | Pass | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | Image Age P95 ms | Img Buf Max | Invalid Pose Publishes |",
-        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Run | Pass | V2 Tags | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | IMU Lag P95 ms | Image Age P95 ms | Img Buf Max | Invalid Pose Publishes |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for index, item in enumerate(summaries, start=1):
         lines.append(
             f"| {index} | {item.get('stability_pass')} | "
+            f"{item.get('required_v2_tags_present')} | "
             f"{item.get('imu_initialized')} | "
             f"{item.get('ok_ratio_after_init')} | "
             f"{item.get('reset_count_after_init')} | "
             f"{item.get('final_keyframes')} | "
             f"{item.get('median_inliers_after_init')} | "
             f"{item.get('median_tracked_map_points_after_init')} | "
+            f"{item.get('image_to_last_imu_ms', {}).get('p95')} | "
             f"{item.get('processed_image_age_ms', {}).get('p95')} | "
             f"{item.get('img_buf_size_max')} | "
             f"{item.get('invalid_pose_publish_count')} |"
@@ -196,6 +209,8 @@ def main() -> int:
     )
     parser.add_argument("--timeout-sec", type=float, default=0.0)
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
 
     bag_path = read_latest_bag(args.bag_path, args.latest_file)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -239,11 +254,14 @@ def main() -> int:
         )
         run_prefix.with_suffix(".md").write_text(render_markdown(summary), encoding="utf-8")
 
-        if returncode not in (0, 130, 143):
+        if returncode != 0:
             print(f"run {run_index} returned {returncode}", file=sys.stderr)
 
     write_aggregate(args.label, bag_path, summaries, args.output_dir)
-    return 0 if all(item.get("stability_pass") for item in summaries) else 1
+    return 0 if all(
+        item.get("stability_pass") and item.get("returncode") == 0
+        for item in summaries
+    ) else 1
 
 
 if __name__ == "__main__":

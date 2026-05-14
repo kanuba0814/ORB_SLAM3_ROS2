@@ -7,6 +7,8 @@ import argparse
 import csv
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -23,6 +25,16 @@ DEFAULT_LATEST_FILES = (
     WORKSPACE / "bags" / "LATEST_BAG.txt",
     WORKSPACE / "bags" / "goalDebug" / "LATEST_BAG.txt",
 )
+ALLOWED_REPLAY_TOPICS = {
+    "/sync/image_raw",
+    "/sync/imu",
+    "/sync/imu_batch",
+    "/imu/pipeline_ready",
+    "/rosout",
+}
+ALLOWED_IMAGE_TOPICS = {"/sync/image_raw"}
+ALLOWED_IMU_TOPICS = {"/sync/imu", "/sync/imu_batch"}
+BANNED_SELECTED_TOPICS = {"/image_raw", "/imu/data_raw", "/imu/raw_hw"}
 
 
 def read_latest_bag(explicit_bag: str | None, latest_file: Path | None) -> Path:
@@ -64,15 +76,205 @@ def launch_command(args: argparse.Namespace, bag_path: Path) -> list[str]:
         f"use_pangolin:={str(args.use_pangolin).lower()}",
         f"rate:={args.rate}",
         f"duration:={args.duration}",
+        f"play_delay:={args.play_delay}",
         f"qos_profile_overrides_path:={args.qos_profile_overrides_path}",
     ]
 
 
-def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]], output_dir: Path) -> None:
+def read_bag_topics(bag_path: Path) -> set[str]:
+    db_files = sorted(bag_path.glob("*.db3"))
+    if not db_files:
+        raise FileNotFoundError(f"no rosbag2 sqlite .db3 files found under {bag_path}")
+    topics: set[str] = set()
+    for db_file in db_files:
+        with sqlite3.connect(db_file) as connection:
+            for (name,) in connection.execute("select name from topics"):
+                topics.add(str(name))
+    return topics
+
+
+def read_topic_stats(bag_path: Path, topic_name: str) -> dict[str, Any]:
+    total_count = 0
+    first_ns: int | None = None
+    last_ns: int | None = None
+    for db_file in sorted(bag_path.glob("*.db3")):
+        with sqlite3.connect(db_file) as connection:
+            topic_rows = list(
+                connection.execute("select id from topics where name = ?", (topic_name,))
+            )
+            for (topic_id,) in topic_rows:
+                row = connection.execute(
+                    "select count(*), min(timestamp), max(timestamp) "
+                    "from messages where topic_id = ?",
+                    (topic_id,),
+                ).fetchone()
+                if not row:
+                    continue
+                count, min_timestamp, max_timestamp = row
+                total_count += int(count or 0)
+                if min_timestamp is not None:
+                    first_ns = (
+                        int(min_timestamp)
+                        if first_ns is None
+                        else min(first_ns, int(min_timestamp))
+                    )
+                if max_timestamp is not None:
+                    last_ns = (
+                        int(max_timestamp)
+                        if last_ns is None
+                        else max(last_ns, int(max_timestamp))
+                    )
+    fps_span = None
+    if (
+        total_count > 1
+        and first_ns is not None
+        and last_ns is not None
+        and last_ns > first_ns
+    ):
+        fps_span = (total_count - 1) * 1_000_000_000.0 / (last_ns - first_ns)
+    return {
+        "topic": topic_name,
+        "count": total_count,
+        "first_ns": first_ns,
+        "last_ns": last_ns,
+        "fps_span": fps_span,
+    }
+
+
+def read_bag_time_span_sec(bag_path: Path) -> float | None:
+    first_ns: int | None = None
+    last_ns: int | None = None
+    for db_file in sorted(bag_path.glob("*.db3")):
+        with sqlite3.connect(db_file) as connection:
+            row = connection.execute(
+                "select min(timestamp), max(timestamp) from messages"
+            ).fetchone()
+            if not row:
+                continue
+            min_timestamp, max_timestamp = row
+            if min_timestamp is not None:
+                first_ns = (
+                    int(min_timestamp)
+                    if first_ns is None
+                    else min(first_ns, int(min_timestamp))
+                )
+            if max_timestamp is not None:
+                last_ns = (
+                    int(max_timestamp)
+                    if last_ns is None
+                    else max(last_ns, int(max_timestamp))
+                )
+    if first_ns is None or last_ns is None or last_ns <= first_ns:
+        return None
+    return (last_ns - first_ns) / 1_000_000_000.0
+
+
+def read_camera_fps(settings_file: Path) -> float | None:
+    pattern = re.compile(r"^\s*Camera\.fps\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$")
+    for line in settings_file.read_text(encoding="utf-8").splitlines():
+        match = pattern.match(line)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]:
+    if not bag_path.exists():
+        raise FileNotFoundError(f"bag path does not exist: {bag_path}")
+    if not bag_path.is_dir():
+        raise NotADirectoryError(f"bag path is not a directory: {bag_path}")
+
+    topics = read_bag_topics(bag_path)
+    selected_topics = {args.image_topic, args.imu_topic}
+    banned_selected = selected_topics & BANNED_SELECTED_TOPICS
+    if banned_selected:
+        raise ValueError(f"selected forbidden replay topics: {sorted(banned_selected)}")
+    if args.image_topic not in ALLOWED_IMAGE_TOPICS:
+        raise ValueError(f"image topic must be one of {sorted(ALLOWED_IMAGE_TOPICS)}")
+    if args.imu_topic not in ALLOWED_IMU_TOPICS:
+        raise ValueError(f"IMU topic must be one of {sorted(ALLOWED_IMU_TOPICS)}")
+
+    missing = sorted(topic for topic in selected_topics if topic not in topics)
+    if missing:
+        raise ValueError(f"selected replay topics are missing from bag: {missing}")
+
+    settings_file = Path(args.settings_file).expanduser()
+    if not settings_file.exists():
+        raise FileNotFoundError(f"settings file does not exist: {settings_file}")
+    settings_camera_fps = read_camera_fps(settings_file)
+    if settings_camera_fps is None:
+        raise ValueError(f"settings file is missing Camera.fps: {settings_file}")
+    qos_path = Path(args.qos_profile_overrides_path).expanduser()
+    if args.qos_profile_overrides_path and not qos_path.exists():
+        raise FileNotFoundError(f"QoS override file does not exist: {qos_path}")
+
+    try:
+        rate = max(float(args.rate), 1e-6)
+        requested_duration_sec = float(args.duration)
+        play_delay_sec = max(float(args.play_delay), 0.0)
+        timeout_sec = float(args.timeout_sec)
+    except ValueError as exc:
+        raise ValueError(f"invalid replay timing argument: {exc}") from exc
+    bag_time_span_sec = read_bag_time_span_sec(bag_path)
+    replay_duration_sec = (
+        requested_duration_sec
+        if requested_duration_sec > 0.0
+        else bag_time_span_sec
+    )
+    required_timeout_sec = None
+    if replay_duration_sec is not None:
+        required_timeout_sec = play_delay_sec + (replay_duration_sec / rate) + 15.0
+    if (
+        timeout_sec > 0.0
+        and required_timeout_sec is not None
+        and timeout_sec < required_timeout_sec
+    ):
+        raise ValueError(
+            "timeout too low for replay: "
+            f"timeout_sec={timeout_sec:.3f}, "
+            f"required_timeout_sec>={required_timeout_sec:.3f}"
+        )
+
+    ignored = sorted(topic for topic in topics if topic not in ALLOWED_REPLAY_TOPICS)
+    if ignored:
+        print(
+            "preflight: ignoring non-replay bag topics: " + ", ".join(ignored),
+            file=sys.stderr,
+        )
+    return {
+        "bag_topics": sorted(topics),
+        "ignored_bag_topics": ignored,
+        "selected_topics": {
+            "image": args.image_topic,
+            "imu": args.imu_topic,
+        },
+        "image_topic_stats": read_topic_stats(bag_path, args.image_topic),
+        "bag_time_span_sec": bag_time_span_sec,
+        "replay_duration_sec": replay_duration_sec,
+        "required_timeout_sec": required_timeout_sec,
+        "timeout_sec": timeout_sec,
+        "rate": rate,
+        "play_delay_sec": play_delay_sec,
+        "settings_camera_fps": settings_camera_fps,
+        "settings_file": str(settings_file),
+        "qos_profile_overrides_path": (
+            str(qos_path) if args.qos_profile_overrides_path else ""
+        ),
+    }
+
+
+def write_aggregate(
+    label: str,
+    bag_path: Path,
+    summaries: list[dict[str, Any]],
+    output_dir: Path,
+    preflight: dict[str, Any] | None = None,
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     aggregate = {
         "label": label,
         "bag_path": str(bag_path),
+        "preflight": preflight or {},
         "run_count": len(summaries),
         "pass_count": sum(1 for item in summaries if item.get("stability_pass")),
         "all_passed": bool(summaries) and all(
@@ -89,6 +291,7 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
     csv_path = output_dir / f"{label}.csv"
     fieldnames = [
         "run",
+        "returncode",
         "stability_pass",
         "required_v2_tags_present",
         "imu_initialized",
@@ -102,9 +305,19 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
         "image_to_last_imu_ms_p95",
         "track_ms_p50",
         "track_ms_p95",
+        "input_image_fps_est_p50",
+        "input_image_fps_est_p95",
+        "input_imu_fps_est_p50",
+        "orb_processed_fps_est_p50",
+        "orb_processed_fps_est_p95",
         "processed_image_age_ms_p95",
+        "oldest_img_age_ms_p95",
         "img_buf_size_max",
+        "img_buf_size_final",
+        "imu_buf_size_max",
         "dropped_img_count",
+        "dropped_imu_count",
+        "controlled_backlog_pass",
         "pose_publish_blocked_count",
         "invalid_pose_publish_count",
     ]
@@ -114,6 +327,7 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
         for index, item in enumerate(summaries, start=1):
             writer.writerow({
                 "run": index,
+                "returncode": item.get("returncode"),
                 "stability_pass": item.get("stability_pass"),
                 "required_v2_tags_present": item.get("required_v2_tags_present"),
                 "imu_initialized": item.get("imu_initialized"),
@@ -130,10 +344,26 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
                     "image_to_last_imu_ms", {}).get("p95"),
                 "track_ms_p50": item.get("track_ms", {}).get("p50"),
                 "track_ms_p95": item.get("track_ms", {}).get("p95"),
+                "input_image_fps_est_p50": item.get(
+                    "input_image_fps_est", {}).get("p50"),
+                "input_image_fps_est_p95": item.get(
+                    "input_image_fps_est", {}).get("p95"),
+                "input_imu_fps_est_p50": item.get(
+                    "input_imu_fps_est", {}).get("p50"),
+                "orb_processed_fps_est_p50": item.get(
+                    "orb_processed_fps_est", {}).get("p50"),
+                "orb_processed_fps_est_p95": item.get(
+                    "orb_processed_fps_est", {}).get("p95"),
                 "processed_image_age_ms_p95": item.get(
                     "processed_image_age_ms", {}).get("p95"),
+                "oldest_img_age_ms_p95": item.get(
+                    "oldest_img_age_ms", {}).get("p95"),
                 "img_buf_size_max": item.get("img_buf_size_max"),
+                "img_buf_size_final": item.get("img_buf_size_final"),
+                "imu_buf_size_max": item.get("imu_buf_size_max"),
                 "dropped_img_count": item.get("dropped_img_count"),
+                "dropped_imu_count": item.get("dropped_imu_count"),
+                "controlled_backlog_pass": item.get("controlled_backlog_pass"),
                 "pose_publish_blocked_count": item.get("pose_publish_blocked_count"),
                 "invalid_pose_publish_count": item.get("invalid_pose_publish_count"),
             })
@@ -142,16 +372,43 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
         f"# {label}",
         "",
         f"- bag_path: `{bag_path}`",
+        "- selected_image_topic: "
+        f"`{(preflight or {}).get('selected_topics', {}).get('image')}`",
+        "- selected_imu_topic: "
+        f"`{(preflight or {}).get('selected_topics', {}).get('imu')}`",
+        "- ignored_bag_topics: "
+        f"`{', '.join((preflight or {}).get('ignored_bag_topics', []))}`",
+        "- image_topic_fps_span: "
+        f"`{(preflight or {}).get('image_topic_stats', {}).get('fps_span')}`",
+        "- settings_camera_fps: "
+        f"`{(preflight or {}).get('settings_camera_fps')}`",
+        "- settings_file: "
+        f"`{(preflight or {}).get('settings_file')}`",
+        "- qos_profile_overrides_path: "
+        f"`{(preflight or {}).get('qos_profile_overrides_path')}`",
+        "- bag_time_span_sec: "
+        f"`{(preflight or {}).get('bag_time_span_sec')}`",
+        "- replay_duration_sec: "
+        f"`{(preflight or {}).get('replay_duration_sec')}`",
+        "- required_timeout_sec: "
+        f"`{(preflight or {}).get('required_timeout_sec')}`",
+        "- timeout_sec: "
+        f"`{(preflight or {}).get('timeout_sec')}`",
+        "- rate: "
+        f"`{(preflight or {}).get('rate')}`",
+        "- play_delay_sec: "
+        f"`{(preflight or {}).get('play_delay_sec')}`",
         f"- run_count: `{len(summaries)}`",
         f"- pass_count: `{aggregate['pass_count']}`",
         f"- all_passed: `{aggregate['all_passed']}`",
         "",
-        "| Run | Pass | V2 Tags | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | IMU Lag P95 ms | Image Age P95 ms | Img Buf Max | Invalid Pose Publishes |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Run | Return | Pass | V2 Tags | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | IMU Lag P95 ms | Image Age P95 ms | ORB FPS P50 | Input FPS P50 | Backlog OK | Img Buf Max | Invalid Pose Publishes |",
+        "| ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
     ]
     for index, item in enumerate(summaries, start=1):
         lines.append(
-            f"| {index} | {item.get('stability_pass')} | "
+            f"| {index} | {item.get('returncode')} | "
+            f"{item.get('stability_pass')} | "
             f"{item.get('required_v2_tags_present')} | "
             f"{item.get('imu_initialized')} | "
             f"{item.get('ok_ratio_after_init')} | "
@@ -161,6 +418,9 @@ def write_aggregate(label: str, bag_path: Path, summaries: list[dict[str, Any]],
             f"{item.get('median_tracked_map_points_after_init')} | "
             f"{item.get('image_to_last_imu_ms', {}).get('p95')} | "
             f"{item.get('processed_image_age_ms', {}).get('p95')} | "
+            f"{item.get('orb_processed_fps_est', {}).get('p50')} | "
+            f"{item.get('input_image_fps_est', {}).get('p50')} | "
+            f"{item.get('controlled_backlog_pass')} | "
             f"{item.get('img_buf_size_max')} | "
             f"{item.get('invalid_pose_publish_count')} |"
         )
@@ -203,9 +463,16 @@ def main() -> int:
     parser.add_argument("--use-pangolin", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--rate", default="1.0")
     parser.add_argument("--duration", default="0.0")
+    parser.add_argument("--play-delay", default="2.0")
     parser.add_argument(
         "--qos-profile-overrides-path",
         default=str(PACKAGE_ROOT / "config" / "bag_qos_override.yaml"),
+    )
+    parser.add_argument("--preflight", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Run local bag/topic/settings checks and exit before launching ROS.",
     )
     parser.add_argument("--timeout-sec", type=float, default=0.0)
     args = parser.parse_args()
@@ -213,6 +480,15 @@ def main() -> int:
         parser.error("--runs must be at least 1")
 
     bag_path = read_latest_bag(args.bag_path, args.latest_file)
+    preflight_info: dict[str, Any] | None = None
+    if args.preflight:
+        try:
+            preflight_info = preflight_replay(args, bag_path)
+        except Exception as exc:
+            parser.error(f"preflight failed: {exc}")
+    if args.preflight_only:
+        print(f"preflight passed for {bag_path}")
+        return 0
     args.output_dir.mkdir(parents=True, exist_ok=True)
     summaries: list[dict[str, Any]] = []
 
@@ -257,7 +533,7 @@ def main() -> int:
         if returncode != 0:
             print(f"run {run_index} returned {returncode}", file=sys.stderr)
 
-    write_aggregate(args.label, bag_path, summaries, args.output_dir)
+    write_aggregate(args.label, bag_path, summaries, args.output_dir, preflight_info)
     return 0 if all(
         item.get("stability_pass") and item.get("returncode") == 0
         for item in summaries

@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -35,6 +36,7 @@ ALLOWED_REPLAY_TOPICS = {
 ALLOWED_IMAGE_TOPICS = {"/sync/image_raw"}
 ALLOWED_IMU_TOPICS = {"/sync/imu", "/sync/imu_batch"}
 BANNED_SELECTED_TOPICS = {"/image_raw", "/imu/data_raw", "/imu/raw_hw"}
+REQUIRED_QOS_OVERRIDE_TOPICS = {"/sync/image_raw", "/sync/imu", "/sync/imu_batch"}
 
 
 def parse_topic_csv(value: str) -> list[str]:
@@ -96,6 +98,9 @@ def launch_command(args: argparse.Namespace, bag_path: Path) -> list[str]:
         f"enable_video_recording:={str(args.enable_video_recording).lower()}",
         "publish_pose_only_when_tracking_ok:="
         f"{str(args.publish_pose_only_when_tracking_ok).lower()}",
+        f"min_pose_publish_inliers:={args.min_pose_publish_inliers}",
+        "min_pose_publish_tracked_mappoints:="
+        f"{args.min_pose_publish_tracked_mappoints}",
         f"max_image_queue_size:={args.max_image_queue_size}",
         f"max_imu_queue_size:={args.max_imu_queue_size}",
         f"drop_stale_images:={str(args.drop_stale_images).lower()}",
@@ -208,6 +213,29 @@ def read_camera_fps(settings_file: Path) -> float | None:
     return None
 
 
+def read_qos_override_topics(qos_path: Path) -> list[str]:
+    topics: list[str] = []
+    for raw_line in qos_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.rstrip()
+        if not line or line.lstrip().startswith("#"):
+            continue
+        if line.startswith((" ", "\t")):
+            continue
+        if ":" not in line:
+            raise ValueError(f"QoS override has invalid top-level line: {line}")
+        topic = line.split(":", 1)[0].strip().strip("'\"")
+        if topic:
+            topics.append(topic)
+    topics = sorted(topics)
+    topic_set = set(topics)
+    if topic_set != REQUIRED_QOS_OVERRIDE_TOPICS:
+        raise ValueError(
+            "QoS override topics must exactly match sync bag topics: "
+            f"expected={sorted(REQUIRED_QOS_OVERRIDE_TOPICS)}, actual={topics}"
+        )
+    return topics
+
+
 def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]:
     if not bag_path.exists():
         raise FileNotFoundError(f"bag path does not exist: {bag_path}")
@@ -266,6 +294,7 @@ def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]
     qos_path = Path(args.qos_profile_overrides_path).expanduser()
     if args.qos_profile_overrides_path and not qos_path.exists():
         raise FileNotFoundError(f"QoS override file does not exist: {qos_path}")
+    qos_override_topics = read_qos_override_topics(qos_path) if args.qos_profile_overrides_path else []
 
     try:
         rate = max(float(args.rate), 1e-6)
@@ -315,6 +344,7 @@ def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]
             "imu": args.imu_topic,
         },
         "image_topic_stats": read_topic_stats(bag_path, args.image_topic),
+        "imu_topic_stats": read_topic_stats(bag_path, args.imu_topic),
         "bag_time_span_sec": bag_time_span_sec,
         "replay_duration_sec": replay_duration_sec,
         "required_timeout_sec": required_timeout_sec,
@@ -327,6 +357,7 @@ def preflight_replay(args: argparse.Namespace, bag_path: Path) -> dict[str, Any]
         "qos_profile_overrides_path": (
             str(qos_path) if args.qos_profile_overrides_path else ""
         ),
+        "qos_override_topics": qos_override_topics,
     }
 
 
@@ -360,6 +391,8 @@ def write_aggregate(
         "run",
         "returncode",
         "stability_pass",
+        "timed_out",
+        "timeout_sec",
         "required_v2_tags_present",
         "imu_initialized",
         "ok_ratio_after_init",
@@ -397,6 +430,8 @@ def write_aggregate(
                 "run": index,
                 "returncode": item.get("returncode"),
                 "stability_pass": item.get("stability_pass"),
+                "timed_out": item.get("timed_out"),
+                "timeout_sec": item.get("timeout_sec"),
                 "required_v2_tags_present": item.get("required_v2_tags_present"),
                 "imu_initialized": item.get("imu_initialized"),
                 "ok_ratio_after_init": item.get("ok_ratio_after_init"),
@@ -475,13 +510,15 @@ def write_aggregate(
         f"- pass_count: `{aggregate['pass_count']}`",
         f"- all_passed: `{aggregate['all_passed']}`",
         "",
-        "| Run | Return | Pass | V2 Tags | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | IMU Lag P95 ms | Image Age P95 ms | ORB FPS P50 | Input FPS P50 | Backlog OK | Img Buf Max | Invalid Pose Publishes | Runtime Errors |",
-        "| ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
+        "| Run | Return | Pass | Timed Out | Timeout sec | V2 Tags | IMU Init | OK Ratio | Reset After Init | Final KFs | Median Inliers | Median MPs | IMU Lag P95 ms | Image Age P95 ms | ORB FPS P50 | Input FPS P50 | Backlog OK | Img Buf Max | Invalid Pose Publishes | Runtime Errors |",
+        "| ---: | ---: | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
     ]
     for index, item in enumerate(summaries, start=1):
         lines.append(
             f"| {index} | {item.get('returncode')} | "
             f"{item.get('stability_pass')} | "
+            f"{item.get('timed_out')} | "
+            f"{item.get('timeout_sec')} | "
             f"{item.get('required_v2_tags_present')} | "
             f"{item.get('imu_initialized')} | "
             f"{item.get('ok_ratio_after_init')} | "
@@ -529,6 +566,8 @@ def main() -> int:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
+    parser.add_argument("--min-pose-publish-inliers", default="15")
+    parser.add_argument("--min-pose-publish-tracked-mappoints", default="15")
     parser.add_argument("--max-image-queue-size", default="2")
     parser.add_argument("--max-imu-queue-size", default="500")
     parser.add_argument("--drop-stale-images", action=argparse.BooleanOptionalAction, default=True)
@@ -593,21 +632,33 @@ def main() -> int:
             log_file.write("$ " + " ".join(command) + "\n")
             log_file.flush()
             started = time.time()
+            timed_out = False
+            process = subprocess.Popen(
+                command,
+                cwd=EXTRA_WS,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=os.environ.copy(),
+                start_new_session=True,
+            )
             try:
-                completed = subprocess.run(
-                    command,
-                    cwd=EXTRA_WS,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    timeout=args.timeout_sec if args.timeout_sec > 0 else None,
-                    check=False,
-                    env=os.environ.copy(),
+                returncode = process.wait(
+                    timeout=args.timeout_sec if args.timeout_sec > 0 else None
                 )
-                returncode = completed.returncode
             except subprocess.TimeoutExpired:
+                timed_out = True
                 returncode = 124
                 log_file.write(f"\nTIMEOUT after {args.timeout_sec} seconds\n")
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    log_file.write("TIMEOUT cleanup escalated to SIGKILL\n")
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                except ProcessLookupError:
+                    process.wait()
             elapsed = time.time() - started
             log_file.write(f"\nreturncode={returncode} elapsed_sec={elapsed:.3f}\n")
 
@@ -615,6 +666,8 @@ def main() -> int:
         summary["run_index"] = run_index
         summary["returncode"] = returncode
         summary["elapsed_wall_sec"] = elapsed
+        summary["timed_out"] = timed_out
+        summary["timeout_sec"] = args.timeout_sec
         summary["command"] = command
         summaries.append(summary)
         run_prefix.with_suffix(".json").write_text(

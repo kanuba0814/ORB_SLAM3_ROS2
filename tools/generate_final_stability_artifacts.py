@@ -30,9 +30,37 @@ ALLOWED_REPLAY_TOPICS = {
     "/rosout",
 }
 BANNED_SELECTED_TOPICS = {"/image_raw", "/imu/data_raw", "/imu/raw_hw"}
+REQUIRED_QOS_OVERRIDE_TOPICS = {"/sync/image_raw", "/sync/imu", "/sync/imu_batch"}
 CAMERA_FPS_RE = re.compile(
     r"^\s*Camera\.fps\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$"
 )
+CONFIG_SNAPSHOT_KEYS = (
+    "Camera.fps",
+    "ORBextractor.nFeatures",
+    "ORBextractor.iniThFAST",
+    "ORBextractor.minThFAST",
+    "IMU.Frequency",
+    "IMU.NoiseGyro",
+    "IMU.NoiseAcc",
+    "IMU.GyroWalk",
+    "IMU.AccWalk",
+    "IMU.InsertKFsWhenLost",
+    "LocalMapping.ResetOnSmallMotionBeforeInertialBA2",
+    "LocalMapping.ImuMonoInitMinTime",
+    "Tracking.FramesToResetIMU",
+    "Tracking.ResetActiveMapBeforeInertialBA2",
+    "Tracking.MinInliersImuMonoPostInit",
+)
+REQUIRED_EXCLUDED_HYPOTHESIS_TERMS = {
+    "offset": ("offset",),
+    "Tbc": ("tbc",),
+    "IMU units": ("imu units",),
+    "QoS": ("qos",),
+    "nFeatures": ("nfeatures",),
+    "queue backlog": ("queue backlog",),
+    "LocalMapping backlog": ("localmapping backlog",),
+    "pose fake publishing": ("pose fake publishing",),
+}
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -88,6 +116,31 @@ def read_camera_fps(settings_file: Path) -> float | None:
         if match:
             return float(match.group(1))
     return None
+
+
+def read_config_snapshot(settings_file: Path) -> dict[str, str]:
+    key_pattern = "|".join(re.escape(key) for key in CONFIG_SNAPSHOT_KEYS)
+    scalar_re = re.compile(rf"^\s*({key_pattern})\s*:\s*([^#]+?)\s*(?:#.*)?$")
+    values: dict[str, str] = {}
+    for line in settings_file.read_text(encoding="utf-8").splitlines():
+        match = scalar_re.match(line)
+        if match:
+            values[match.group(1)] = match.group(2).strip()
+    return {key: values.get(key, "(missing)") for key in CONFIG_SNAPSHOT_KEYS}
+
+
+def require_excluded_hypothesis_coverage(excluded_hypotheses: list[str]) -> None:
+    normalized = "\n".join(excluded_hypotheses).lower()
+    missing = [
+        label
+        for label, terms in REQUIRED_EXCLUDED_HYPOTHESIS_TERMS.items()
+        if not any(term in normalized for term in terms)
+    ]
+    if missing:
+        raise ValueError(
+            "excluded hypotheses are missing required topics: "
+            + ", ".join(missing)
+        )
 
 
 def require_settings_match_preflight(settings_file: Path, preflight: dict[str, Any]) -> None:
@@ -165,11 +218,28 @@ def require_final_replay_preflight(aggregate: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("preflight image topic has no recorded messages")
     if image_topic_stats.get("fps_span") is None:
         raise ValueError("preflight image topic is missing fps_span")
+    imu_topic_stats = preflight.get("imu_topic_stats")
+    if not isinstance(imu_topic_stats, dict):
+        raise ValueError("preflight is missing imu_topic_stats")
+    if int(imu_topic_stats.get("count") or 0) <= 0:
+        raise ValueError("preflight IMU topic has no recorded messages")
+    if imu_topic_stats.get("fps_span") is None:
+        raise ValueError("preflight IMU topic is missing fps_span")
 
     required_paths = ("settings_file", "qos_profile_overrides_path")
     for key in required_paths:
         if not isinstance(preflight.get(key), str) or not preflight.get(key):
             raise ValueError(f"preflight is missing {key}")
+    qos_override_topics = preflight.get("qos_override_topics")
+    if not isinstance(qos_override_topics, list) or not qos_override_topics:
+        raise ValueError("preflight is missing qos_override_topics")
+    qos_override_topic_set = {str(topic) for topic in qos_override_topics}
+    if qos_override_topic_set != REQUIRED_QOS_OVERRIDE_TOPICS:
+        raise ValueError(
+            "preflight QoS override topics must exactly match sync bag topics: "
+            f"expected={sorted(REQUIRED_QOS_OVERRIDE_TOPICS)}, "
+            f"actual={sorted(qos_override_topic_set)}"
+        )
     if preflight.get("settings_camera_fps") is None:
         raise ValueError("preflight is missing settings_camera_fps")
 
@@ -266,6 +336,8 @@ def require_ros2_wrapper_command(
         "debug_runtime_metrics": "true",
         "enable_video_recording": "false",
         "publish_pose_only_when_tracking_ok": "true",
+        "min_pose_publish_inliers": "15",
+        "min_pose_publish_tracked_mappoints": "15",
         "max_image_queue_size": "2",
         "max_imu_queue_size": "500",
         "drop_stale_images": "true",
@@ -402,6 +474,12 @@ def require_run_stability_gates(run: dict[str, Any], index: int) -> None:
     )
     require_metric_gate(
         failures,
+        "image_to_last_imu_ms.p50",
+        metric(run, "image_to_last_imu_ms.p50"),
+        lambda value: abs(float(value)) <= 20.0,
+    )
+    require_metric_gate(
+        failures,
         "image_to_last_imu_ms.p95",
         metric(run, "image_to_last_imu_ms.p95"),
         lambda value: abs(float(value)) <= 20.0,
@@ -484,6 +562,10 @@ def require_passing_aggregate(aggregate: dict[str, Any], min_runs: int) -> list[
             raise ValueError(
                 f"run {index} has invalid elapsed_wall_sec={elapsed_wall_sec}"
             )
+        if "timed_out" not in run:
+            raise ValueError(f"run {index} is missing timed_out")
+        if run.get("timed_out") is not False:
+            raise ValueError(f"run {index} timed_out={run.get('timed_out')}")
         if not run.get("stability_pass"):
             raise ValueError(f"run {index} has stability_pass={run.get('stability_pass')}")
         if int(run.get("returncode", 1) or 0) != 0:
@@ -528,17 +610,19 @@ def require_passing_aggregate(aggregate: dict[str, Any], min_runs: int) -> list[
 
 def render_metrics_table(runs: list[dict[str, Any]]) -> str:
     lines = [
-        "| Run | IMU init time | OK ratio | Reset after init | Reset last 60s | "
+        "| Run | Pass | Timed out | IMU init time | OK ratio | Reset after init | Reset last 60s | "
         "Max lost streak s | Final KFs | Median inliers | Median MPs | "
         "IMU lag p50/p95 ms | Track p50/p95 ms | Image age p95 ms | "
-        "Img buf max | Dropped images | ORB FPS p50 | Pose blocked | "
+        "Img buf max | Dropped images | ORB FPS p50 | Backlog pass | Pose blocked | "
         "Invalid pose publishes | Runtime errors |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-        "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+        "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for index, run in enumerate(runs, start=1):
         lines.append(
-            f"| {index} | {run.get('first_imu_initialized_time')} | "
+            f"| {index} | {run.get('stability_pass')} | "
+            f"{run.get('timed_out')} | "
+            f"{run.get('first_imu_initialized_time')} | "
             f"{run.get('ok_ratio_after_init')} | "
             f"{run.get('reset_count_after_init')} | "
             f"{run.get('reset_delta_last_60_sec')} | "
@@ -553,6 +637,7 @@ def render_metrics_table(runs: list[dict[str, Any]]) -> str:
             f"{run.get('img_buf_size_max')} | "
             f"{run.get('dropped_img_count')} | "
             f"{metric(run, 'orb_processed_fps_est.p50')} | "
+            f"{run.get('controlled_backlog_pass')} | "
             f"{run.get('pose_publish_blocked_count')} | "
             f"{run.get('invalid_pose_publish_count')} | "
             f"{run.get('runtime_error_count')} |"
@@ -560,8 +645,48 @@ def render_metrics_table(runs: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def render_commands(runs: list[dict[str, Any]]) -> str:
-    lines = ["# Final Commands", ""]
+def render_commands(
+    aggregate: dict[str, Any],
+    runs: list[dict[str, Any]],
+    preflight: dict[str, Any],
+) -> str:
+    label = aggregate.get("label")
+    timeout_sec = preflight.get("timeout_sec")
+    build_command = (
+        "docker exec -w /home/gxxl/slam_ws_v2/extra_ws "
+        "autoware_env_v2_host bash -lc 'source /opt/ros/humble/setup.bash && "
+        "source /home/gxxl/slam_ws_v2/driver_ws/install/setup.bash && "
+        "ORB_SLAM3_ROOT_DIR=/home/gxxl/slam_ws_v2/libs/ORB_SLAM3 "
+        "colcon build --packages-select orb_slam3_ros2 --cmake-args "
+        "-DORB_SLAM3_ROOT_DIR=/home/gxxl/slam_ws_v2/libs/ORB_SLAM3'"
+    )
+    replay_command = (
+        "docker exec -w /home/gxxl/slam_ws_v2 autoware_env_v2_host bash -lc "
+        "'source /opt/ros/humble/setup.bash && "
+        "source /home/gxxl/slam_ws_v2/driver_ws/install/setup.bash && "
+        "source /home/gxxl/slam_ws_v2/extra_ws/install/setup.bash && "
+        "ORB_SLAM3_ROOT_DIR=/home/gxxl/slam_ws_v2/libs/ORB_SLAM3 "
+        "python3 extra_ws/src/ORB_SLAM3_ROS2/tools/run_stability_replay.py "
+        f"--runs {len(runs)} --label {label} --timeout-sec {timeout_sec} "
+        "--min-pose-publish-inliers 15 "
+        "--min-pose-publish-tracked-mappoints 15'"
+    )
+    lines = [
+        "# Final Commands",
+        "",
+        "## Container Build",
+        "",
+        "```bash",
+        build_command,
+        "```",
+        "",
+        "## Container Replay Harness",
+        "",
+        "```bash",
+        replay_command,
+        "```",
+        "",
+    ]
     for index, run in enumerate(runs, start=1):
         command = run.get("command")
         if isinstance(command, list):
@@ -600,6 +725,10 @@ def render_report(
     commit_lines = "\n".join(f"- {item}" for item in kept_commits)
     excluded_lines = "\n".join(f"- {item}" for item in excluded_hypotheses)
     risk_lines = "\n".join(f"- {item}" for item in risks)
+    config_snapshot = "\n".join(
+        f"- {key}: `{value}`"
+        for key, value in read_config_snapshot(settings_path).items()
+    )
 
     return "\n".join([
         "# Final ORB Stability Report",
@@ -618,8 +747,15 @@ def render_report(
         f"- settings_camera_fps: `{preflight.get('settings_camera_fps')}`",
         f"- settings_file: `{preflight.get('settings_file')}`",
         f"- replay_topics: `{', '.join(preflight.get('replay_topics', []))}`",
+        f"- qos_override_topics: `{', '.join(preflight.get('qos_override_topics', []))}`",
+        "- image_topic_count: "
+        f"`{preflight.get('image_topic_stats', {}).get('count')}`",
         "- image_topic_fps_span: "
         f"`{preflight.get('image_topic_stats', {}).get('fps_span')}`",
+        "- imu_topic_count: "
+        f"`{preflight.get('imu_topic_stats', {}).get('count')}`",
+        "- imu_topic_fps_span: "
+        f"`{preflight.get('imu_topic_stats', {}).get('fps_span')}`",
         f"- timeout_sec: `{preflight.get('timeout_sec')}`",
         f"- required_timeout_sec: `{preflight.get('required_timeout_sec')}`",
         f"- start_offset_sec: `{preflight.get('start_offset_sec')}`",
@@ -634,6 +770,10 @@ def render_report(
         "",
         f"- source settings: `{settings_path}`",
         f"- copied to: `best_config.yaml`",
+        "",
+        "### Config Snapshot",
+        "",
+        config_snapshot,
         "",
         "## Replay Metrics",
         "",
@@ -679,6 +819,41 @@ def render_decision(aggregate: dict[str, Any], kept_commits: list[str], risks: l
     ])
 
 
+def render_patch_summary(
+    aggregate: dict[str, Any],
+    kept_commits: list[str],
+    excluded_hypotheses: list[str],
+    risks: list[str],
+) -> str:
+    kept = "\n".join(f"- {item}" for item in kept_commits)
+    excluded = "\n".join(f"- {item}" for item in excluded_hypotheses)
+    risk_lines = "\n".join(f"- {item}" for item in risks)
+    return "\n".join([
+        "# Final Patch Summary",
+        "",
+        "## Accepted Replay Evidence",
+        "",
+        f"- label: `{aggregate.get('label')}`",
+        f"- bag: `{aggregate.get('bag_path')}`",
+        f"- run_count: `{aggregate.get('run_count')}`",
+        f"- pass_count: `{aggregate.get('pass_count')}`",
+        f"- all_passed: `{aggregate.get('all_passed')}`",
+        "",
+        "## Kept Changes",
+        "",
+        kept,
+        "",
+        "## Excluded Hypotheses",
+        "",
+        excluded,
+        "",
+        "## Remaining Risks",
+        "",
+        risk_lines,
+        "",
+    ])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("aggregate_json", type=Path)
@@ -716,6 +891,7 @@ def main() -> int:
         raise ValueError("at least one --kept-commit entry is required")
     if not args.excluded_hypothesis:
         raise ValueError("at least one --excluded-hypothesis entry is required")
+    require_excluded_hypothesis_coverage(args.excluded_hypothesis)
     if not args.risk:
         raise ValueError("at least one --risk entry is required")
 
@@ -737,13 +913,16 @@ def main() -> int:
         encoding="utf-8",
     )
     (args.output_dir / "final_commands.md").write_text(
-        render_commands(runs),
+        render_commands(aggregate, runs, preflight),
         encoding="utf-8",
     )
     (args.output_dir / "final_patch_summary.md").write_text(
-        "# Final Patch Summary\n\n"
-        + "\n".join(f"- {item}" for item in args.kept_commit)
-        + "\n",
+        render_patch_summary(
+            aggregate,
+            args.kept_commit,
+            args.excluded_hypothesis,
+            args.risk,
+        ),
         encoding="utf-8",
     )
     print(f"validated latest bag: {latest_bag}")

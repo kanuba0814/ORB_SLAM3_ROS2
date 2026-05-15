@@ -26,6 +26,8 @@ TAGS = {
 }
 OK_STATES = {"OK", "OK_KLT"}
 BAD_STATES = {"RECENTLY_LOST", "LOST", "NOT_INITIALIZED"}
+POSE_PUBLISH_MIN_INLIERS = 15
+POSE_PUBLISH_MIN_TRACKED_MAPPOINTS = 15
 
 
 def parse_value(value: str) -> Any:
@@ -90,6 +92,37 @@ def get_time(record: dict[str, Any]) -> float | None:
         if isinstance(value, (int, float)) and math.isfinite(float(value)):
             return float(value)
     return None
+
+
+def numeric_field(record: dict[str, Any], key: str) -> float | None:
+    value = record.get(key)
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return float(value)
+    return None
+
+
+def invalid_pose_publish(record: dict[str, Any]) -> bool:
+    has_pose = numeric_field(record, "has_pose")
+    if has_pose is None or int(has_pose) != 1:
+        return True
+
+    state = str(record.get("tracking_state", "UNKNOWN"))
+    if state not in OK_STATES:
+        return True
+
+    reason = str(record.get("reason", ""))
+    if reason and reason != "ok":
+        return True
+
+    inliers = numeric_field(record, "num_inliers")
+    tracked_mappoints = numeric_field(record, "num_tracked_mappoints")
+    if inliers is None or tracked_mappoints is None:
+        return True
+    if inliers < POSE_PUBLISH_MIN_INLIERS:
+        return True
+    if tracked_mappoints < POSE_PUBLISH_MIN_TRACKED_MAPPOINTS:
+        return True
+    return False
 
 
 def parse_runtime_log(path: Path) -> dict[str, Any]:
@@ -178,8 +211,7 @@ def parse_runtime_log(path: Path) -> dict[str, Any]:
     pose_publish_blocked_count = 0
     for record in pose_gate:
         publish = int(record.get("publish_pose", 0) or 0) == 1
-        state = str(record.get("tracking_state", "UNKNOWN"))
-        if publish and state not in OK_STATES:
+        if publish and invalid_pose_publish(record):
             invalid_pose_publish_count += 1
         if not publish:
             pose_publish_blocked_count += 1
@@ -237,6 +269,7 @@ def parse_runtime_log(path: Path) -> dict[str, Any]:
         "visual_quality_records": len(visual),
         "runtime_error_count": len(errors),
     }
+    image_to_last_imu_p50 = summary["image_to_last_imu_ms"]["p50"]
     image_to_last_imu_p95 = summary["image_to_last_imu_ms"]["p95"]
     required_v2_tags_present = all(
         summary["record_counts"].get(name, 0) > 0
@@ -271,6 +304,8 @@ def parse_runtime_log(path: Path) -> dict[str, Any]:
         and summary["final_keyframes"] >= 20
         and (summary["median_tracked_map_points_after_init"] or 0) >= 80
         and (summary["median_inliers_after_init"] or 0) >= 50
+        and image_to_last_imu_p50 is not None
+        and abs(image_to_last_imu_p50) <= 20.0
         and image_to_last_imu_p95 is not None
         and abs(image_to_last_imu_p95) <= 20.0
         and (summary["processed_image_age_ms"]["p95"] or math.inf) < 150.0
